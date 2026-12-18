@@ -1,0 +1,11 @@
+.DS_Store
+icons/.DS_Store
+
+# Local debug captures / one-off scripts
+主页 _ X.html
+主页 _ X_files/
+patch.js
+patch_disconnect.js
+patch_fallback.js
+patch_find.js
+patch_long.js

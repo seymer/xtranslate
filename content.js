@@ -22,9 +22,9 @@
 (() => {
   'use strict';
 
-  const SHOW_ORIGINAL_LABELS = ['显示原文', 'Show original'];
-  const SHOW_TRANSLATION_LABELS = ['显示翻译', 'Show translation'];
-  const SHOW_MORE_LABELS = ['显示更多', 'Show more'];
+  const SHOW_ORIGINAL_LABELS = ['显示原文', 'Show original', '查看原文', 'View original'];
+  const SHOW_TRANSLATION_LABELS = ['显示翻译', 'Show translation', '翻译帖子', '翻译推文', 'Translate post', 'View translation', '查看翻译', 'Translate'];
+  const SHOW_MORE_LABELS = ['显示更多', 'Show more', 'Show more posts'];
   const POLL_MS = 80;
   const POLL_MAX = 3000;
   // 单条 processPair 最多要经历 expandShowMore + waitForChange 各两次（每次最长 POLL_MAX），
@@ -78,7 +78,51 @@
     return true;
   }
 
-  const isTweetText = (el) => el && el.matches && (el.matches('div[data-testid="tweetText"]') || el.matches('div[data-testid="UserDescription"]'));
+  function isTweetText(el) {
+    if (!el || !el.matches || el.tagName !== 'DIV') return false;
+    if (el.matches('div[data-testid="tweetText"]') || el.matches('div[data-testid="UserDescription"]')) return true;
+    if (el.closest('.xtl-wrap')) return false;
+    if (el.getAttribute('dir') !== 'auto') return false;
+    // Avoid picking the translation control/status row itself (it also has dir="auto" in the new layout).
+    if (el.querySelector('[data-icon="icon-logo-grok"], [data-icon="icon-settings"]')) return false;
+    const txt = norm(el.textContent || '');
+    if (txt) {
+      // Status rows like "翻译自 英语" / "About automatic translations"
+      const isStatusish = SHOW_ORIGINAL_LABELS.some((l) => txt.includes(l))
+        || SHOW_TRANSLATION_LABELS.some((l) => txt.includes(l))
+        || txt.startsWith('翻译自')
+        || txt.startsWith('Translated from')
+        || txt.includes('自动翻译')
+        || txt.includes('Automatic translation');
+      // Real tweet bodies can be long; status rows are short.
+      if (isStatusish && txt.length <= 120) return false;
+    }
+    // X 2026+ redesign: body text div uses whitespace-pre-wrap (and often lang="..")
+    const cls = typeof el.className === 'string' ? el.className : (el.getAttribute('class') || '');
+    if (/\bwhitespace-pre-wrap\b/.test(cls)) return true;
+    // Older/newer variants: direct child span id ends with -text
+    if (el.querySelector(':scope > span[id$="-text"]')) return true;
+    return false;
+  }
+
+  function findTweetTextCandidates(scope) {
+    if (!scope || !scope.querySelectorAll) return [];
+    const out = [];
+    const seen = new Set();
+    const push = (el) => {
+      if (!el || seen.has(el)) return;
+      if (!isTweetText(el)) return;
+      // Avoid picking our own inserted blocks or nested duplicates
+      if (el.closest('.xtl-wrap')) return;
+      seen.add(el);
+      out.push(el);
+    };
+    scope.querySelectorAll('div[data-testid="tweetText"], div[data-testid="UserDescription"]').forEach(push);
+    // New X layout: tweet body is often a div[dir="auto"] with whitespace-pre-wrap (no data-testid, no -text span id).
+    // push() validates via isTweetText(), so this stays selective.
+    scope.querySelectorAll('div[dir="auto"]').forEach(push);
+    return out;
+  }
 
   function hasThirdPartyTranslation(root) {
     if (!root) return false;
@@ -101,20 +145,58 @@
   function getTweetId(tweetText) {
     try {
       const article = tweetText.closest('article');
-      if (!article) return null;
+      const embedded = tweetText.closest('[data-slot="embedded-tweet-frame"], .embedded-tweet');
+      const root = article || tweetText.closest('[data-testid="cellInnerDiv"]') || tweetText.parentElement;
+      if (!root) return null;
       // 引用推文里也有 /status/ 链接；优先取带 <time> 的永久链接，避免拿错 ID
-      const links = Array.from(article.querySelectorAll('a[href*="/status/"]'))
-        .filter((link) => link.closest('article') === article);
-      const link = links.find((candidate) => candidate.querySelector('time')) || links[0];
-      if (!link) return null;
-      const m = link.href.match(/\/status\/(\d+)/);
-      return m ? m[1] : null;
+      const links = Array.from(root.querySelectorAll('a[href*="/status/"]'))
+        .filter((link) => !article || link.closest('article') === article);
+      const byTime = links.find((candidate) => candidate.querySelector('time'));
+      if (byTime) {
+        const m = byTime.href.match(/\/status\/(\d+)/);
+        if (m) return m[1];
+      }
+      // New X layout: permalink often has no <time> but contains date-like text or analytics nearby.
+      // Prefer links whose visible text looks like a timestamp (contains ':' or year/month/day separators).
+      const byText = links.find((candidate) => /(\d{1,2}:\d{2})|年|月|日|\b20\d{2}\b/.test(norm(candidate.textContent)));
+      const link = byText || links[0];
+      if (link) {
+        const m = link.href.match(/\/status\/(\d+)/);
+        if (m) return m[1];
+      }
+
+      // Status-page fallback: URL itself is the tweet permalink, but only for the page's primary tweet.
+      // Never guess for embedded/quoted/reply tweets without an explicit permalink link.
+      const m = (location.pathname || '').match(/\/status\/(\d+)/);
+      if (!m) return null;
+      if (embedded) return null;
+      const statusId = m[1];
+
+      // Old layout: main tweet is in an article on the status page.
+      if (article) {
+        const articles = Array.from(document.querySelectorAll('main article, article'))
+          .filter((a) => a.querySelector('a[href*="/status/"]'));
+        if (articles.length === 0 || articles[0] === article) return statusId;
+        return null;
+      }
+
+      // New layout may have no article. Use the page's status anchor (if present) to confirm this node is the focal tweet.
+      const statusLinks = Array.from(document.querySelectorAll(`a[href*="/status/${statusId}"]`));
+      const focalAnchor = statusLinks.find((a) => /(\d{1,2}:\d{2})|年|月|日|\b20\d{2}\b/.test(norm(a.textContent))) || statusLinks[0];
+      if (!focalAnchor) return null;
+      const focalCell = focalAnchor.closest('[data-testid="cellInnerDiv"]') || focalAnchor.parentElement;
+      if (focalCell && (focalCell === root || focalCell.contains(tweetText) || root.contains(focalCell))) return statusId;
+      return null;
     } catch (_) { return null; }
   }
 
   /** 获取 tweetText 的局部搜索容器（限制 querySelector 范围，避免拿错节点） */
   function getLocalScope(tweetText) {
-    return tweetText.closest('article') || tweetText.parentElement || document.body;
+    return tweetText.closest('[data-slot="embedded-tweet-frame"]')
+      || tweetText.closest('.embedded-tweet')
+      || tweetText.closest('article')
+      || tweetText.parentElement
+      || document.body;
   }
 
   /* ==================== 句子/段落拆分 ==================== */
@@ -259,104 +341,148 @@
 
   /* ==================== 按钮识别 ==================== */
 
-  function isShowOriginalBtn(el) {
+  function matchesLabel(el, labels) {
     if (!(el instanceof HTMLElement)) return false;
-    if (el.tagName !== 'BUTTON' && el.getAttribute('role') !== 'button') return false;
-    return SHOW_ORIGINAL_LABELS.includes(norm(el.getAttribute('aria-label') || el.innerText || ''));
+    const role = el.getAttribute('role');
+    const tag = el.tagName;
+    const clickable = tag === 'BUTTON' || tag === 'A' || role === 'button' || role === 'link' || el.tabIndex >= 0;
+    if (!clickable) return false;
+    const label = norm(el.getAttribute('aria-label') || el.innerText || el.textContent || '');
+    if (!label) return false;
+    if (labels.includes(label)) return true;
+    // X 有时会在按钮文案里附带额外空白/图标文本，做一次宽松匹配
+    const lower = label.toLowerCase();
+    return labels.some((candidate) => {
+      const c = candidate.toLowerCase();
+      return lower === c || lower.startsWith(c) || lower.endsWith(c);
+    });
+  }
+
+  function isShowOriginalBtn(el) {
+    return matchesLabel(el, SHOW_ORIGINAL_LABELS);
   }
 
   function isShowTranslationBtn(el) {
-    if (!(el instanceof HTMLElement)) return false;
-    if (el.tagName !== 'BUTTON' && el.getAttribute('role') !== 'button') return false;
-    return SHOW_TRANSLATION_LABELS.includes(norm(el.getAttribute('aria-label') || el.innerText || ''));
+    return matchesLabel(el, SHOW_TRANSLATION_LABELS);
   }
 
   function isShowMoreBtn(el) {
-    if (!(el instanceof HTMLElement)) return false;
-    if (el.tagName !== 'BUTTON' && el.getAttribute('role') !== 'button') return false;
-    return SHOW_MORE_LABELS.includes(norm(el.getAttribute('aria-label') || el.innerText || ''));
+    return matchesLabel(el, SHOW_MORE_LABELS);
   }
 
   /* ==================== DOM 定位 ==================== */
 
   /**
    * 由按钮定位所属的 tweetText。
-   * 策略：优先在 article 内搜索（最快），找不到则逐级向上遍历祖先（兼容横幅在 article 外的情况）。
+   * 从按钮向上逐级找最近公共容器，避免命中嵌套引用/转推里的正文。
    */
   function findTweetTextForBtn(btn) {
-    // 第一步：尝试 article 范围（最常见布局）
-    const articleScope = btn.closest('article');
-    if (articleScope) {
-      const tt = findTweetTextInScope(btn, articleScope);
-      if (tt) return tt;
-    }
-    // 第二步：逐级向上遍历（兼容翻译横幅在 article 外层的布局）
+    const btnArticle = btn.closest('article');
+
     let p = btn.parentElement;
-    for (let i = 0; i < 8 && p; i++) {
-      if (p === articleScope) { p = p.parentElement; continue; } // 跳过已搜过的 article
-      const tt = findTweetTextInScope(btn, p);
+    for (let i = 0; i < 12 && p; i++) {
+      const tt = findTweetTextInScope(btn, p, btnArticle);
+      if (tt) return tt;
+      if (p === btnArticle) break;
+      p = p.parentElement;
+    }
+
+    // 兜底：按钮在 article 外层时，向上继续找（限制范围）
+    p = btnArticle ? btnArticle.parentElement : (btn.parentElement || null);
+    for (let i = 0; i < 6 && p; i++) {
+      const tt = findTweetTextInScope(btn, p, btnArticle);
       if (tt) return tt;
       p = p.parentElement;
     }
-    dbg('findTweetText: FAIL');
+
+    // New X status-page layout: controls/body may not be inside article and may be far apart in the tree.
+    if (!btnArticle) {
+      const broadScopes = [
+        btn.closest('[data-testid="cellInnerDiv"]'),
+        btn.closest('[data-testid="tweet"]'),
+        btn.closest('main'),
+      ].filter(Boolean);
+      for (const scope of broadScopes) {
+        const tt = findTweetTextInScope(btn, scope, null);
+        if (tt) return tt;
+      }
+    }
+
+    dbg('findTweetText: FAIL', { btn: norm(btn.getAttribute('aria-label') || btn.textContent).slice(0, 30) });
     return null;
   }
 
+  function nodeDistance(a, b) {
+    const ancestors = new Map();
+    let cur = a;
+    let d = 0;
+    while (cur) {
+      ancestors.set(cur, d);
+      if (cur === b) return d;
+      cur = cur.parentElement;
+      d++;
+    }
+    cur = b;
+    d = 0;
+    while (cur) {
+      if (ancestors.has(cur)) return ancestors.get(cur) + d;
+      cur = cur.parentElement;
+      d++;
+    }
+    return Infinity;
+  }
+
   /**
-   * Bug3: 在指定容器内查找距离按钮最近的 tweetText（双向查找）。
-   * 优先找按钮之后的，找不到则找按钮之前最近的。
+   * 在指定容器内查找距离按钮最近的 tweetText。
+   * 使用 DOM 距离而不是单纯前后关系，兼容“按钮在正文上方/下方”以及嵌套引用推文。
    */
-  function findTweetTextInScope(btn, scope) {
-    const candidates = scope.querySelectorAll('div[data-testid="tweetText"], div[data-testid="UserDescription"]');
-    let bestFollowing = null;
-    let bestPreceding = null;
+  function findTweetTextInScope(btn, scope, btnArticle) {
+    let candidates = findTweetTextCandidates(scope);
+    if (btnArticle) {
+      candidates = candidates.filter((tt) => tt.closest('article') === btnArticle);
+    }
+    let best = null;
+    let bestScore = Infinity;
     for (const tt of candidates) {
-      const pos = btn.compareDocumentPosition(tt);
-      if (pos & Node.DOCUMENT_POSITION_FOLLOWING) {
-        // 按钮在 tweetText 之前（最常见），取第一个即可
-        if (!bestFollowing) {
-          bestFollowing = tt;
-        }
-      } else if (pos & Node.DOCUMENT_POSITION_PRECEDING) {
-        // 按钮在 tweetText 之后（某些布局），取最后一个（最近的）
-        bestPreceding = tt;
+      const dist = nodeDistance(btn, tt);
+      if (dist < bestScore) {
+        best = tt;
+        bestScore = dist;
       }
     }
-    // 绝大多数情况下，翻译按钮在推文正文下方（推文在前，按钮在后）
-    if (bestPreceding) {
-      dbg('findTweetText: OK (preceding)', { btn: btn.getAttribute('aria-label'), tweetText: bestPreceding.textContent.slice(0, 40) });
-      return bestPreceding;
-    }
-    if (bestFollowing) {
-      dbg('findTweetText: OK (following)', { btn: btn.getAttribute('aria-label'), tweetText: bestFollowing.textContent.slice(0, 40) });
-      return bestFollowing;
+    if (best) {
+      dbg('findTweetText: OK', { dist: bestScore, text: best.textContent.slice(0, 40) });
+      return best;
     }
     return null;
   }
 
   function findShowOriginalBtnNear(tt) {
-    // 优先在 article 内搜索
-    const articleScope = tt.closest('article');
-    if (articleScope) {
-      const btn = findBtnInScope(articleScope, isShowOriginalBtn);
-      if (btn) return btn;
-    }
-    // 向上遍历（兼容按钮在 article 外的情况）
+    const ttArticle = tt.closest('article');
+    const scopes = [];
+    if (ttArticle) scopes.push(ttArticle);
     let p = tt.parentElement;
-    for (let i = 0; i < 6 && p; i++) {
-      if (p === articleScope) { p = p.parentElement; continue; }
-      const btn = findBtnInScope(p, isShowOriginalBtn);
-      if (btn) return btn;
+    for (let i = 0; i < 8 && p; i++) {
+      if (!scopes.includes(p)) scopes.push(p);
       p = p.parentElement;
     }
-    return null;
-  }
 
-  /** 在容器内查找第一个匹配的按钮 */
-  function findBtnInScope(scope, predicate) {
-    const btns = scope.querySelectorAll('[role="button"], button');
-    for (const b of btns) { if (predicate(b)) return b; }
-    return null;
+    let best = null;
+    let bestDist = Infinity;
+    for (const scope of scopes) {
+      const btns = scope.querySelectorAll('[role="button"], [role="link"], button, a');
+      for (const b of btns) {
+        if (!isShowOriginalBtn(b)) continue;
+        const bArticle = b.closest('article');
+        if (ttArticle && bArticle && bArticle !== ttArticle) continue;
+        const d = nodeDistance(tt, b);
+        if (d < bestDist) {
+          best = b;
+          bestDist = d;
+        }
+      }
+    }
+    return best;
   }
 
   /** Bug6: 改进 wrap 检测 — 向后遍历 sibling 查找，并校验关联 */
@@ -405,12 +531,53 @@
     el.click();
   }
 
-  function waitForChange(tweetText, prevHTML) {
+  function waitForChange(tweetText, prevHTML, expectedTweetId) {
+    let scope = getLocalScope(tweetText);
+    const origArticle = tweetText.closest('article');
+    const origEmbedded = tweetText.closest('[data-slot="embedded-tweet-frame"], .embedded-tweet');
+    const expectedId = expectedTweetId || getTweetId(tweetText);
     return new Promise((resolve) => {
       const t0 = Date.now();
       const timer = setInterval(() => {
-        if (!tweetText.isConnected) { clearInterval(timer); return resolve({ disconnected: true }); }
-        if (tweetText.innerHTML !== prevHTML) { clearInterval(timer); dbg('waitForChange:', Date.now() - t0, 'ms'); return resolve(tweetText.innerHTML); }
+        // Common case: same node, content swapped by React.
+        if (tweetText.isConnected && tweetText.innerHTML !== prevHTML) {
+          clearInterval(timer);
+          dbg('waitForChange:', Date.now() - t0, 'ms');
+          return resolve({ html: tweetText.innerHTML, node: tweetText });
+        }
+
+        if (!scope.isConnected) {
+          scope = (tweetText.isConnected && getLocalScope(tweetText)) || origEmbedded || origArticle || document.body;
+        }
+
+        // New X UI may replace the body node. Only accept an unambiguous replacement.
+        if (!tweetText.isConnected) {
+          let candidates = findTweetTextCandidates(scope).filter((n) =>
+            n.isConnected && n.innerHTML !== prevHTML && !records.has(n) && !pending.has(n)
+          );
+          if (origArticle) {
+            candidates = candidates.filter((n) => n.closest('article') === origArticle);
+          }
+          if (origEmbedded) {
+            candidates = candidates.filter((n) => !!n.closest('[data-slot="embedded-tweet-frame"], .embedded-tweet'));
+          } else {
+            candidates = candidates.filter((n) => !n.closest('[data-slot="embedded-tweet-frame"], .embedded-tweet'));
+          }
+          if (candidates.length === 1) {
+            clearInterval(timer);
+            dbg('waitForChange(replaced):', Date.now() - t0, 'ms');
+            return resolve({ html: candidates[0].innerHTML, node: candidates[0] });
+          }
+          if (candidates.length > 1 && expectedId) {
+            const byId = candidates.filter((n) => getTweetId(n) === expectedId);
+            if (byId.length === 1) {
+              clearInterval(timer);
+              dbg('waitForChange(replaced by tweetId):', Date.now() - t0, 'ms');
+              return resolve({ html: byId[0].innerHTML, node: byId[0] });
+            }
+          }
+        }
+
         if (Date.now() - t0 > POLL_MAX) { clearInterval(timer); dbg('waitForChange: TIMEOUT'); return resolve(null); }
       }, POLL_MS);
     });
@@ -783,6 +950,7 @@
   function setRecord(node, rec) {
     records.set(node, rec);
     recordNodes.add(node);
+    rememberRecord(rec);
   }
 
   /** 从 records + recordNodes 中删除 */
@@ -790,6 +958,40 @@
     records.delete(node);
     recordNodes.delete(node);
     if (node && node.classList) node.classList.remove('xtl-mask-orig');
+  }
+
+  // Survives React node replacement so we can rebuild without re-clicking (which causes visible toggling).
+  const recordByTweetId = new Map(); // tweetId -> record
+
+  function rememberRecord(rec) {
+    if (rec && rec.tweetId) recordByTweetId.set(rec.tweetId, rec);
+  }
+
+  function tryRestoreFromCache(tt) {
+    if (!enabled) return false;
+    const tweetId = getTweetId(tt);
+    if (!tweetId) return false;
+    const rec = recordByTweetId.get(tweetId);
+    if (!rec || !rec.origHTML || !rec.transHTML) return false;
+    if (hasThirdPartyTranslation(tt)) return false;
+    if (hasWrapNear(tt)) { setRecord(tt, rec); return true; }
+
+    // Avoid re-clicking X's translation toggle for a tweet we've already processed.
+    // Re-clicking is what causes the visible "switching between original and translation" loop.
+    setRecord(tt, rec);
+    if (mode === 'block') {
+      const currentHead = norm(tt.textContent).slice(0, 32);
+      const looksLikeOrig = rec.head && currentHead.startsWith(rec.head.slice(0, 32));
+      if (!looksLikeOrig) {
+        // Restore original content without clicking X controls.
+        try { tt.innerHTML = rec.origHTML; } catch (_) {}
+      }
+    } else {
+      // Interleave mode hides the live node; don't force innerHTML (reduces React churn).
+    }
+    buildAndInsert(tt, rec);
+    dbg('restored from tweetId cache', { tweetId });
+    return true;
   }
 
   /** 包装 processPair 并设置超时保护，防止单条推文阻塞整个 scan */
@@ -863,23 +1065,31 @@
       await expandShowMore(tweetText);
       const origHTML = tweetText.innerHTML;
       nativeClick(btn);
-      let transHTML = await waitForChange(tweetText, origHTML);
-      if (transHTML && transHTML.disconnected) { cleanupPending(tweetText, pendingKey, true); return; }
-      if (transHTML) { await expandShowMore(tweetText); transHTML = tweetText.innerHTML; }
+      let transRes = await waitForChange(tweetText, origHTML, tweetId);
+      if (transRes && transRes.disconnected) { cleanupPending(tweetText, pendingKey, true); return; }
+      let transHTML = transRes ? transRes.html : null;
+      let node = (transRes && transRes.node && transRes.node.isConnected) ? transRes.node : tweetText;
+      if (transHTML) { await expandShowMore(node); transHTML = node.isConnected ? node.innerHTML : transHTML; }
       if (!transHTML) { dbg('processPair: FAIL (translate timeout)'); failedBtns.set(btn, Date.now()); cleanupPending(tweetText, pendingKey); return; }
 
-      const revertBtn = findShowOriginalBtnNear(tweetText);
+      const revertBtn = findShowOriginalBtnNear(node);
       let reverted = false;
       if (revertBtn) {
         nativeClick(revertBtn);
-        reverted = !!(await waitForChange(tweetText, transHTML));
+        const revertRes = await waitForChange(node, transHTML, tweetId);
+        if (revertRes && revertRes.html) {
+          node = (revertRes.node && revertRes.node.isConnected) ? revertRes.node : node;
+          reverted = true;
+        }
       }
-      if (!reverted) { try { tweetText.innerHTML = origHTML; } catch (_) {} }
+      if (!reverted) {
+        try { if (node.isConnected) node.innerHTML = origHTML; } catch (_) {}
+      }
       if (!enabled) { cleanupPending(tweetText, pendingKey); return; }
 
       const rec = { tweetId, transHTML, origHTML, note: extractNote(btn), origText: htmlToText(origHTML), head: htmlToText(origHTML).slice(0, 32), transHead: htmlToText(transHTML).slice(0, 32) };
-      setRecord(tweetText, rec);
-      buildAndInsert(tweetText, rec);
+      setRecord(node, rec);
+      buildAndInsert(node, rec);
       cleanupPending(tweetText, pendingKey, true);
       return;
     }
@@ -889,15 +1099,17 @@
     const transHTML = tweetText.innerHTML;
     const note = extractNote(btn);
     nativeClick(btn);
-    let origHTML = await waitForChange(tweetText, transHTML);
-    if (origHTML && origHTML.disconnected) { cleanupPending(tweetText, pendingKey, true); return; }
-    if (origHTML) { await expandShowMore(tweetText); origHTML = tweetText.innerHTML; }
+    let origRes = await waitForChange(tweetText, transHTML, tweetId);
+    if (origRes && origRes.disconnected) { cleanupPending(tweetText, pendingKey, true); return; }
+    let origHTML = origRes ? origRes.html : null;
+    let node = (origRes && origRes.node && origRes.node.isConnected) ? origRes.node : tweetText;
+    if (origHTML) { await expandShowMore(node); origHTML = node.isConnected ? node.innerHTML : origHTML; }
     if (!origHTML) { dbg('processPair: FAIL (original timeout)'); failedBtns.set(btn, Date.now()); cleanupPending(tweetText, pendingKey); return; }
-    if (!enabled) { try { tweetText.innerHTML = transHTML; } catch (_) {} cleanupPending(tweetText, pendingKey); return; }
+    if (!enabled) { try { if (node.isConnected) node.innerHTML = transHTML; } catch (_) {} cleanupPending(tweetText, pendingKey); return; }
 
     const rec = { tweetId, transHTML, origHTML, note, origText: htmlToText(origHTML), head: htmlToText(origHTML).slice(0, 32), transHead: htmlToText(transHTML).slice(0, 32) };
-    setRecord(tweetText, rec);
-    buildAndInsert(tweetText, rec);
+    setRecord(node, rec);
+    buildAndInsert(node, rec);
     cleanupPending(tweetText, pendingKey, true);
   }
 
@@ -925,6 +1137,9 @@
       deleteRecord(tweetText);
       return false;
     }
+
+    // If X replaced the node but the tweetId is the same, keep the record keyed by tweetId for restore.
+    rememberRecord(rec);
 
     // 查找 wrap（向后遍历 sibling，兼容 React 插入的额外层）
     let foundWrap = null;
@@ -956,7 +1171,10 @@
     if (!enabled) return;
     if (!isRetry) retryRemaining = 3;
     let hasRetry = false;
-    const candidates = document.querySelectorAll('article [role="button"], article button, [role="button"], button');
+    // X 改版后翻译控件可能不再是 <button>，而是 role=link/button 的可点击元素；也可能不在 article 内
+    const candidates = document.querySelectorAll(
+      'article [role="button"], article [role="link"], article button, article a, [data-testid="translation"] [role="button"], [data-testid="translation"] [role="link"], [data-testid="translation"] button, [data-testid="translation"] a, main [role="button"], main [role="link"], main button'
+    );
     dbg('scan: candidates', candidates.length);
 
     for (const el of candidates) {
@@ -976,6 +1194,10 @@
       if (pending.has(tt)) continue;
       if (isValid(tt)) continue;
       if (hasWrapNear(tt)) continue;
+
+      // If X re-rendered/replaced nodes after we already processed this tweet, rebuild from cache
+      // instead of clicking the translation toggle again (clicking again is what causes the visible loop).
+      if (tryRestoreFromCache(tt)) continue;
 
       const tweetId = getTweetId(tt);
 
@@ -1013,8 +1235,8 @@
       wrap.remove();
     });
 
-    document.querySelectorAll('div[data-testid="tweetText"], div[data-testid="UserDescription"]').forEach((tt) => {
-      if (!tt.classList.contains('xtl-hidden')) return;
+    document.querySelectorAll('div.xtl-hidden').forEach((tt) => {
+      if (!isTweetText(tt)) return;
       const parent = tt.parentElement;
       if (!parent) return;
       Array.from(parent.children).forEach((child) => {
@@ -1048,7 +1270,13 @@
       }
 
       tt.classList.remove('xtl-hidden');
-      try { tt.innerHTML = rec.origHTML; } catch (_) {}
+      // Normalize live node to original before (re)inserting our block.
+      // Block mode displays the live node as "original", so leaving translation here would duplicate it.
+      // Interleave hides the live node, but normalizing keeps isValid/restore logic consistent.
+      const alreadyOrig = (tt.innerHTML === rec.origHTML) || (rec.head && norm(tt.textContent).startsWith(rec.head.slice(0, 32)));
+      if (!alreadyOrig && rec.origHTML) {
+        try { tt.innerHTML = rec.origHTML; } catch (_) {}
+      }
       removeAllWraps(tt);
       buildAndInsert(tt, rec);
     }
@@ -1114,7 +1342,7 @@
   }
 
   function tweetTextForArticle(article) {
-    return Array.from(article.querySelectorAll('div[data-testid="tweetText"]'))
+    return findTweetTextCandidates(article)
       .find((node) => node.closest('article') === article) || null;
   }
 
@@ -1347,7 +1575,7 @@
   }
   extensionTimers.push(setInterval(cleanupExpiredEntries, 15000));
 
-  console.info('[XTL] content script ready - build 2026-11-21-keyword-mask');
+  console.info('[XTL] content script ready - build 2026-12-16-x-redesign');
 
   (function loadInitialSettings() {
     if (!extensionContextAlive) return;
